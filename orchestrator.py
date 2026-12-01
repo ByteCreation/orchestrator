@@ -68,11 +68,11 @@ SWAP_CONGESTION_THRESHOLD = int(os.environ.get("ORCHESTRATOR_SWAP_CONGESTION_THR
 # prevents a single other-model request from permanently evicting a GPU.
 IDLE_SWAPBACK_SECONDS = float(os.environ.get("ORCHESTRATOR_IDLE_SWAPBACK_SECONDS", "300"))
 
-# Image-gen cooperation: node-mode.state records the current node
-# mode here. While an image/music-gen job owns a GPU, do not queue model
-# swaps against it; fail fast with an explanatory 503 (token
-# IMAGEGEN_ACTIVE) so agents wait for the automatic restore instead of
-# hanging until the client times out.
+# Image-gen cooperation: a node-mode state file (written by an external
+# wrapper) records the current node mode here. While an image/music-gen job
+# owns a GPU, do not queue model swaps against it; fail fast with an
+# explanatory 503 (token IMAGEGEN_ACTIVE) so clients wait for the automatic
+# restore instead of hanging until their own timeout.
 MODE_STATE_CACHE_TTL = 2.0
 BUSY_MODES = ("imagegen", "imagegen-single", "imagegen-single-fallback", "musicgen")
 
@@ -334,6 +334,12 @@ def build_llama_args(model_id: str, meta: Dict[str, Any], slot: Slot) -> List[st
 
     if meta.get("image_min_tokens"):
         args += ["--image-min-tokens", str(meta["image_min_tokens"])]
+
+    # Concurrent server slots for batched serving (e.g. a resident research
+    # lane). llama-server default is -1 (auto); set a fixed count via the
+    # registry "parallel" key so a single model serves N streams on one GPU.
+    if meta.get("parallel"):
+        args += ["--parallel", str(meta["parallel"])]
 
     return args
 
@@ -744,11 +750,11 @@ class Orchestrator:
         # prevents concurrent requests from piling onto the same slot before
         # active_requests is updated.
         async with self._route_lock:
-            # Image-gen cooperation: while node-mode reports an image/music
-            # gen job, only a model already loaded and ready (e.g. the GPU 0 LLM
-            # that survives imagegen-single) may be served. A request that would
-            # swap a GPU owned by the job gets a fast, self-explanatory 503
-            # instead of hanging until the client times out.
+            # Image-gen cooperation: while the node-mode state file reports an
+            # image/music gen job, only a model already loaded and ready (e.g. the
+            # GPU 0 LLM that survives imagegen-single) may be served. A request
+            # that would swap a GPU owned by the job gets a fast, self-explanatory
+            # 503 instead of hanging until the client times out.
             node_mode = get_node_mode()
             if node_mode in BUSY_MODES and not any(
                 s.state == "ready" and s.loaded_model == model_id for s in self.slots
@@ -766,13 +772,13 @@ class Orchestrator:
                     status_code=503,
                     headers={"Retry-After": "60"},
                     detail=(
-                        f"[IMAGEGEN_ACTIVE] Nothing has crashed: node is "
+                        f"[IMAGEGEN_ACTIVE] Nothing has crashed: this node is "
                         f"intentionally running '{node_mode}' — a local "
                         f"image/music-generation job currently owns the GPU(s), so "
                         f"'{model_id}' cannot be loaded right now. The job restores "
                         f"full LLM service automatically when it finishes (usually "
                         f"1-3 minutes). Please wait and retry this exact request: "
-                        f"poll `curl -s http://<host>:8010/health` every "
+                        f"poll `curl -s http://<host>:{ORCHESTRATOR_PORT}/health` every "
                         f"~30s until every slot reports state=ready (or `cat "
                         f"{MODE_STATE_FILE}` shows 'default'). Current state: "
                         f"{slots_desc}."
@@ -852,9 +858,15 @@ class Orchestrator:
                     for m, _ in list(s.queue._queue)
                     if m == model_id
                 )
+                # Per-model swap threshold override allows high-latency / streaming
+                # models to occupy a second GPU on the first concurrent request,
+                # instead of waiting for the global SWAP_CONGESTION_THRESHOLD.
+                # Use the requested model's metadata, not the wide-slot loop's meta.
+                model_meta = self.registry.get(model_id) or {}
+                model_threshold = model_meta.get("swap_congestion_threshold", SWAP_CONGESTION_THRESHOLD)
                 allow_swap = (
                     not ready_matching
-                    or (matching_load + queued_for_model) >= SWAP_CONGESTION_THRESHOLD
+                    or (matching_load + queued_for_model) >= model_threshold
                 )
                 free_other = [
                     s for s in candidates
@@ -869,12 +881,18 @@ class Orchestrator:
                     self._cancel_swapback(chosen)
                     chosen.active_requests += 1
                     chosen.state = "loading"
-                    chosen.loaded_model = None
+                    # Keep the target model visible: concurrent requests for the
+                    # same model then match rule 1b ("already loading; wait")
+                    # instead of swapping a second GPU to the same model — which
+                    # previously evicted the boot-default model when two concurrent
+                    # requests arrived together. _kill_slot/_start_model_locked manage
+                    # the real process state from here on.
+                    chosen.loaded_model = model_id
                     swap = True
                     logger.info(
                         "Swapping idle slot %d (GPU %d) to %s (threshold=%d, matching_load=%d, queued=%d)",
                         chosen.index, chosen.gpu, model_id,
-                        SWAP_CONGESTION_THRESHOLD, matching_load, queued_for_model,
+                        model_threshold, matching_load, queued_for_model,
                     )
                     # fall through to perform the swap outside the lock.
 
@@ -979,11 +997,29 @@ class Orchestrator:
             if self.shutting_down:
                 event.set()
                 continue
-            # Reserve the slot for the request that queued the swap, then load.
-            self._cancel_swapback(slot)
-            slot.active_requests += 1
-            slot.state = "loading"
-            slot.loaded_model = None
+            # Reserve under the route lock so a request that arrives between the
+            # idle check and the reservation cannot slip in and get its stream
+            # killed by this swap.
+            async with self._route_lock:
+                if slot.active_requests > 0:
+                    slot.queue.put_nowait((model_id, event))
+                    continue
+                # Reserve the slot for the request that queued the swap, then load.
+                self._cancel_swapback(slot)
+                slot.active_requests += 1
+                if slot.state == "ready" and slot.loaded_model == model_id:
+                    # Another request's swap already brought this model up while
+                    # this one sat in the queue: serve it from the existing
+                    # instance instead of restarting (which would kill streams).
+                    logger.info(
+                        "Queued swap of %s on slot %d deduplicated: model already loaded",
+                        model_id, slot.index,
+                    )
+                    event.set()
+                    continue
+                slot.state = "loading"
+                # Keep target visible for rule 1b dedup (see route() swap path).
+                slot.loaded_model = model_id
             # The reservation for this queued request is already held; do not reset it.
             ok = await self._start_model(slot, model_id, reset_flight_state=False)
             if not ok:
@@ -1014,11 +1050,33 @@ class Orchestrator:
         target = slot.url(path)
 
         is_stream = False
+        data = None
         try:
             data = json.loads(body)
             is_stream = data.get("stream", False)
         except Exception:
             pass
+
+        # Strata thinking-budget ladder. Some OpenAI-compatible clients strip the
+        # Strata-only `reasoning_budget_tokens` field and only send `reasoning_effort`.
+        # Map effort -> thinking budget here so every client gets the right cap:
+        #   low -> 4096, medium -> 8192, xhigh / high -> 16384.
+        # Applied only for strata-backend models, only when the request names an
+        # effort AND does not already carry its own budget; an unnamed effort keeps
+        # the server profile default.
+        if isinstance(data, dict):
+            meta = self.registry.get(slot.loaded_model) or {}
+            if meta.get("backend") == "strata":
+                ctk = data.get("chat_template_kwargs")
+                ctk = ctk if isinstance(ctk, dict) else {}
+                effort = data.get("reasoning_effort") or ctk.get("reasoning_effort")
+                ladder = {"low": 4096, "medium": 8192, "high": 16384, "xhigh": 16384}
+                if isinstance(effort, str) and effort in ladder and "reasoning_budget_tokens" not in data:
+                    data["reasoning_budget_tokens"] = ladder[effort]
+                    body = json.dumps(data).encode("utf-8")
+                    headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
+                    logger.info("Strata thinking-budget ladder: model=%s effort=%s -> reasoning_budget_tokens=%d",
+                                slot.loaded_model, effort, ladder[effort])
 
         start = time.time()
         try:
@@ -1403,6 +1461,26 @@ async def admin_start_slot(slot_index: int):
 @app.get("/admin/slot/{slot_index}")
 async def admin_get_slot(slot_index: int):
     return await orchestrator.slot_status(slot_index)
+
+
+@app.post("/admin/registry/reload")
+async def admin_reload_registry():
+    """Reload registry.json without restarting the orchestrator.
+
+    New per-model settings (e.g. swap_congestion_threshold) take effect for
+    subsequent routing decisions after the orchestrator process has been
+    restarted with the updated source. This endpoint refreshes the in-memory
+    registry for runtime changes to model metadata.
+    """
+    try:
+        orchestrator.registry.refresh()
+        return {
+            "status": "ok",
+            "models": len(orchestrator.registry.models),
+            "default_boot": orchestrator.registry.default_boot,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Registry reload failed: {exc}") from exc
 
 
 # -----------------------------------------------------------------------------

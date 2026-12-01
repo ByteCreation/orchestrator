@@ -57,12 +57,13 @@ If `$ORCHESTRATOR_WARM_CACHE_SCRIPT` points at a Python script, the orchestrator
 - OpenAI-compatible: `POST /v1/chat/completions`, `POST /v1/completions`, `GET /v1/models`
 - Two swappable GPU slots (default ports `8011` and `8012`)
 - Registry-driven model swaps with `fit_gpu` placement
-- Congestion-aware routing (`ORCHESTRATOR_SWAP_CONGESTION_THRESHOLD`)
+- Congestion-aware routing (`ORCHESTRATOR_SWAP_CONGESTION_THRESHOLD`), with per-model overrides
 - Idle swap-back to boot default (`ORCHESTRATOR_IDLE_SWAPBACK_SECONDS`)
 - Queueing with timeout (`ORCHESTRATOR_QUEUE_TIMEOUT`)
 - Health endpoint reports per-slot state and node mode
-- Admin endpoint to stop/start a slot on demand
+- Admin endpoints to stop/start a slot and reload the registry on demand
 - Image-gen cooperation gate contract (see above)
+- Strata thinking-budget ladder: maps `reasoning_effort` to a thinking budget for `backend: strata` models
 
 **Security posture:** `/admin/*` is **unauthenticated by design** — the trust boundary is your LAN. Bind to a trusted segment, put an authenticating reverse proxy in front, or firewall the port. **Do not expose `:8010` directly to the internet.**
 
@@ -142,7 +143,7 @@ If `$ORCHESTRATOR_WARM_CACHE_SCRIPT` points at a Python script, the orchestrator
 | `ORCHESTRATOR_OWNER` | `orchestrator` | `owned_by` value reported by `/v1/models`. |
 | `ORCHESTRATOR_PORT` | `8010` | Listen port. |
 | `ORCHESTRATOR_QUEUE_TIMEOUT` | `300` | Seconds to wait for a slot before 503. |
-| `ORCHESTRATOR_SWAP_CONGESTION_THRESHOLD` | `2` | In-flight + queued requests for a model on already-loaded slots before an idle slot is swapped to it. Lower = more aggressive dual-GPU loading. |
+| `ORCHESTRATOR_SWAP_CONGESTION_THRESHOLD` | `2` | In-flight + queued requests for a model on already-loaded slots before an idle slot is swapped to it. Lower = more aggressive dual-GPU loading. Per-model `swap_congestion_threshold` in `registry.json` overrides this. |
 | `ORCHESTRATOR_IDLE_SWAPBACK_SECONDS` | `300` | Idle seconds before a non-`default_boot` slot is swapped back to its boot default. `0` disables. |
 | `ORCHESTRATOR_HEALTH_LENIENT` | unset | `1`/`true`/`yes` treats any ready slot as “ok” for overall `/health` status. |
 
@@ -155,7 +156,7 @@ If `$ORCHESTRATOR_WARM_CACHE_SCRIPT` points at a Python script, the orchestrator
 3. If every slot is busy, continuous-batch onto the least-busy matching slot; if no slot hosts the model, queue a swap on the least-busy slot with `ORCHESTRATOR_QUEUE_TIMEOUT`.
 4. When a slot becomes idle with a non-`default_boot` model, it is automatically swapped back to its boot default after `ORCHESTRATOR_IDLE_SWAPBACK_SECONDS`.
 
-Slot selection and the `active_requests` reservation run under a single route lock, so two concurrent requests cannot both claim the same free slot. If a counter ever leaks (e.g. a client disconnects before cleanup), it is reset the next time the slot (re)starts a model; live counters are not persisted to `state.json`.
+Slot selection and the `active_requests` reservation run under a single route lock, so two concurrent requests cannot both claim the same free slot. The per-slot queue worker also reserves under this lock, preventing a newly-arrived request from being routed to a slot that is about to be killed for a queued swap. If a counter ever leaks (e.g. a client disconnects before cleanup), it is reset the next time the slot (re)starts a model; live counters are not persisted to `state.json`.
 
 ---
 
@@ -200,6 +201,8 @@ Entry fields (all values are what the orchestrator passes to `llama-server` or t
 | `n_cpu_moe`, `moe_cache_mib`, `cpu_moe`, `n_cpu_ffn` | – | CPU MoE / FFN offload. |
 | `split_mode`, `tensor_split`, `override_tensors` | – | Multi-GPU tensor split (advanced). |
 | `spec_type`, `spec_draft_n_max` | – | Speculative decoding (advanced). |
+| `parallel` | int | Passed as `--parallel` to `llama-server` for batched serving on one GPU. |
+| `swap_congestion_threshold` | int | Per-model override for `ORCHESTRATOR_SWAP_CONGESTION_THRESHOLD`. |
 | `external_endpoint` | string | Route to an already-running upstream instead of spawning a child. |
 
 Everything not in this list is ignored by the orchestrator.
@@ -217,6 +220,7 @@ Everything not in this list is ignored by the orchestrator.
 | `POST` | `/admin/slot/{i}/stop` | Kill the slot's child, drain VRAM, mark `stopped`. |
 | `POST` | `/admin/slot/{i}/start` | Load the slot's `default_boot` model. |
 | `GET` | `/admin/slot/{i}` | Slot state. |
+| `POST` | `/admin/registry/reload` | Reload `registry.json` at runtime. |
 
 ---
 
