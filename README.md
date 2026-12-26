@@ -29,6 +29,12 @@ Needed only if any registry entry uses `"backend": "strata"`:
 | A Strata profile JSON | Path comes from the entry's `strata_profile` field; example uses `$ORCHESTRATOR_DATA_DIR/profiles/strata-single.json`. Not shipped. |
 | Strata model packs | Set `STRATA_DATA_DIR` in the service environment. |
 
+**Strata runtime mode** (registry keys `strata_runtime: true` + optional `strata_preset`): for GGUF-route models the orchestrator launches/stops the server via `strata runtime start/stop --profile <preset>` instead of writing a profile JSON and running `strata serve`. Launch presets live under the **service user's** `~/.local/state/strata/launch/` and are named `<preset_base>-<slot-index>` (default base `launch-qwen4-35b-a3b-strata`; the service's `HOME` must contain them — e.g. a systemd `User=` whose home dir holds the presets).
+
+### Optional — VRAM defrag helper
+
+After a slot is killed, the NVIDIA driver's memory pools can stay fragmented and make Strata's expert-cache + drafter allocation fail (silent no-drafter fallback). The orchestrator defragments before each Strata start (and retries once on drain failure or fallback detection) using `ops/cuda-vram-defrag.py` — shipped, but it needs a **torch-capable** interpreter. Default runs it with the orchestrator's own Python (`sys.executable`); if that lacks torch, set `ORCHESTRATOR_VRAM_DEFRAG_PYTHON` (e.g. an imggen venv) and/or `ORCHESTRATOR_VRAM_DEFRAG_SCRIPT`. Missing helper = warning log, no failure.
+
 ### Optional — image-gen cooperation gate
 
 The orchestrator returns a fast `503 [IMAGEGEN_ACTIVE]` while `$ORCHESTRATOR_MODE_STATE` contains `imagegen`, `imagegen-single`, `imagegen-single-fallback`, or `musicgen`. **The writer of that file is not in this repo.** If nothing ever writes it, `get_node_mode()` reads `unknown` and the gate silently never fires — everything else still works normally.
@@ -48,6 +54,7 @@ If `$ORCHESTRATOR_WARM_CACHE_SCRIPT` points at a Python script, the orchestrator
 | `requirements.txt` | `fastapi`, `uvicorn`, `httpx`. |
 | `systemd/orchestrator.service` + `.d/override.conf.example` | Service unit and example drop-in. |
 | `ops/recover.sh` | Manual recovery if the service won't come up. |
+| `ops/cuda-vram-defrag.py` | Optional NVIDIA VRAM defrag helper (needs torch) used before Strata starts. |
 | `README.md`, `LICENSE`, `.gitignore` | Docs and MIT license. |
 
 ---
@@ -63,7 +70,9 @@ If `$ORCHESTRATOR_WARM_CACHE_SCRIPT` points at a Python script, the orchestrator
 - Health endpoint reports per-slot state and node mode
 - Admin endpoints to stop/start a slot and reload the registry on demand
 - Image-gen cooperation gate contract (see above)
-- Strata thinking-budget ladder: maps `reasoning_effort` to a thinking budget for `backend: strata` models
+- Strata thinking-budget ladder: maps `reasoning_effort` to a thinking budget for `backend: strata` models; for other reasoning models whose chat template takes `reasoning_effort`, merges it into `chat_template_kwargs`
+- Strata runtime mode: GGUF-route models launched/stopped via `strata runtime start/stop` with per-slot launch presets
+- VRAM defrag + no-drafter fallback detection: driver memory consolidation before Strata starts, one kill/defrag/restart retry when VRAM won't drain or the engine silently degrades
 
 **Security posture:** `/admin/*` is **unauthenticated by design** — the trust boundary is your LAN. Bind to a trusted segment, put an authenticating reverse proxy in front, or firewall the port. **Do not expose `:8010` directly to the internet.**
 
@@ -139,6 +148,8 @@ If `$ORCHESTRATOR_WARM_CACHE_SCRIPT` points at a Python script, the orchestrator
 | `ORCHESTRATOR_STRATA_BIN` | `/usr/local/bin/strata` | Path to `strata` (only if you use `"backend": "strata"`). |
 | `ORCHESTRATOR_STRATA_PROFILE` | `$ORCHESTRATOR_DATA_DIR/profiles/strata-single.json` | Default Strata profile path. |
 | `ORCHESTRATOR_WARM_CACHE_SCRIPT` | `$ORCHESTRATOR_DATA_DIR/strata-warm-cache.py` | Optional warm-cache helper. |
+| `ORCHESTRATOR_VRAM_DEFRAG_SCRIPT` | `<repo>/ops/cuda-vram-defrag.py` | VRAM defrag helper script (needs torch). |
+| `ORCHESTRATOR_VRAM_DEFRAG_PYTHON` | `sys.executable` | Interpreter for the defrag helper — must have torch. |
 | `ORCHESTRATOR_CUDA_RT` | `/opt/llama-cpp-rt` | Prepended to `LD_LIBRARY_PATH` for llama-server children. |
 | `ORCHESTRATOR_OWNER` | `orchestrator` | `owned_by` value reported by `/v1/models`. |
 | `ORCHESTRATOR_PORT` | `8010` | Listen port. |
@@ -198,10 +209,13 @@ Entry fields (all values are what the orchestrator passes to `llama-server` or t
 | `use_mtp`, `mtp_n_max`, `mtp_draft_model` | – | MTP speculative decoding. |
 | `image_min_tokens` | int | Minimum image tokens (Qwen-VL style). |
 | `load_mode` | string | Passed to `--load-mode`. |
-| `n_cpu_moe`, `moe_cache_mib`, `cpu_moe`, `n_cpu_ffn` | – | CPU MoE / FFN offload. |
-| `split_mode`, `tensor_split`, `override_tensors` | – | Multi-GPU tensor split (advanced). |
+| `lazy_mode` | bool | Passed as `--lazy-mode on`. |
+| `n_cpu_moe`, `moe_cache_mib`, `moe_cache_cpu_share`, `cpu_moe`, `n_cpu_ffn` | – | CPU MoE / FFN offload. |
+| `split_mode`, `tensor_split`, `override_tensors`, `override_kv` | – | Multi-GPU tensor split / KV overrides (advanced). |
 | `spec_type`, `spec_draft_n_max` | – | Speculative decoding (advanced). |
-| `parallel` | int | Passed as `--parallel` to `llama-server` for batched serving on one GPU. |
+| `parallel` | int | Passed as `--parallel`. llama.cpp: for batched serving on one GPU; models without it default to `--parallel 1` unless `wide_slot`. Strata `serve`: per-instance parallelism (default 2 if `wide_slot`, else 1). |
+| `strata_runtime` | bool | Only with `backend: strata`. Launch/stop via `strata runtime start/stop --profile <preset>` instead of a profile JSON + `strata serve`. |
+| `strata_preset` | string | Only with `strata_runtime`. Preset base name; the orchestrator appends `-<slot-index>`. Default `launch-qwen4-35b-a3b-strata`. Presets live under the service user's `~/.local/state/strata/launch/`. |
 | `swap_congestion_threshold` | int | Per-model override for `ORCHESTRATOR_SWAP_CONGESTION_THRESHOLD`. |
 | `external_endpoint` | string | Route to an already-running upstream instead of spawning a child. |
 

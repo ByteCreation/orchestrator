@@ -18,3 +18,7 @@ Environment="CUDA_HOME=/usr/local/cuda"
 # Optional: bundle paths
 # Environment="ORCHESTRATOR_CUDA_RT=/opt/llama-cpp-rt"
 # Environment="ORCHESTRATOR_WARM_CACHE_SCRIPT=/var/lib/orchestrator/strata-warm-cache.py"
+
+# Optional: VRAM defrag helper (ships at ops/cuda-vram-defrag.py; needs torch)
+# Environment="ORCHESTRATOR_VRAM_DEFRAG_SCRIPT=/opt/orchestrator/ops/cuda-vram-defrag.py"
+# Environment="ORCHESTRATOR_VRAM_DEFRAG_PYTHON=/opt/torch-venv/bin/python"

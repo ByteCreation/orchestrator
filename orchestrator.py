@@ -57,6 +57,19 @@ HEALTH_START_TIMEOUT = 300
 VRAM_POLL_INTERVAL = 2
 GRACEFUL_SHUTDOWN_SECONDS = 30
 
+# Optional VRAM defrag helper: forces the NVIDIA driver to consolidate free
+# memory pools after a process kill (a fragmented pool can make Strata's
+# expert-cache + drafter allocation fail, causing a silent no-drafter
+# fallback).  Needs a torch-capable interpreter; when either path is missing
+# the orchestrator logs a warning and skips defrag.  Ships at
+# ops/cuda-vram-defrag.py; override via ORCHESTRATOR_VRAM_DEFRAG_SCRIPT /
+# ORCHESTRATOR_VRAM_DEFRAG_PYTHON.
+VRAM_DEFRAG_SCRIPT = Path(os.environ.get(
+    "ORCHESTRATOR_VRAM_DEFRAG_SCRIPT",
+    str(Path(__file__).resolve().parent / "ops" / "cuda-vram-defrag.py"),
+))
+VRAM_DEFRAG_PYTHON = Path(os.environ.get("ORCHESTRATOR_VRAM_DEFRAG_PYTHON", sys.executable))
+
 # Routing: number of in-flight/queued requests for a model on already-loaded
 # slots before we swap an idle slot to that model. 2 means a single request
 # will batch onto the existing slot; the second concurrent request triggers
@@ -153,6 +166,7 @@ class Slot:
     state: str = "init"  # init, loading, ready, error, stopping, stopped
     active_requests: int = 0
     process: Optional[subprocess.Popen] = None
+    runtime_profile: Optional[str] = None
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     ready_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -210,12 +224,41 @@ async def wait_for_all_vram_drain(gpus: List[int], timeout: int = VRAM_DRAIN_TIM
     return False
 
 
+async def defrag_gpu(gpu: int) -> None:
+    """Force the NVIDIA driver to consolidate free memory on a GPU.
+
+    After a CUDA process is killed, the driver's memory pools can remain
+    fragmented even though nvidia-smi reports the memory as free.  Strata's
+    large expert-cache + DFlash2 drafter allocation can then fail, causing a
+    silent no-drafter fallback.  Allocating and freeing a large buffer forces
+    the driver to defragment and release pools.
+    """
+    if not VRAM_DEFRAG_SCRIPT.exists() or not VRAM_DEFRAG_PYTHON.exists():
+        logger.warning("VRAM defrag helper not available (missing %s or %s)", VRAM_DEFRAG_SCRIPT, VRAM_DEFRAG_PYTHON)
+        return
+    logger.info("Defragmenting GPU %d VRAM before starting Strata...", gpu)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            str(VRAM_DEFRAG_PYTHON), str(VRAM_DEFRAG_SCRIPT), str(gpu),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+        for line in stdout.decode(errors="replace").splitlines():
+            logger.info("[vram-defrag gpu%d] %s", gpu, line)
+    except asyncio.TimeoutError:
+        logger.warning("VRAM defrag on GPU %d timed out", gpu)
+    except Exception:
+        logger.exception("VRAM defrag on GPU %d failed", gpu)
+
+
 async def wait_for_health(slot: Slot, timeout: int = HEALTH_START_TIMEOUT) -> bool:
     deadline = time.time() + timeout
     async with httpx.AsyncClient(timeout=5.0) as client:
         while time.time() < deadline:
-            # If the child process died, abort immediately.
-            if slot.process and slot.process.poll() is not None:
+            # If the child process died, abort immediately.  For strata runtime mode
+            # the launcher process exits once the service is started, so the server
+            # is a separate managed process and we only poll the health endpoint.
+            if slot.process and slot.process.poll() is not None and not slot.runtime_profile:
                 logger.error("Slot %d llama-server exited (code %s) before health OK",
                              slot.index, slot.process.returncode)
                 return False
@@ -277,6 +320,8 @@ def build_llama_args(model_id: str, meta: Dict[str, Any], slot: Slot) -> List[st
     # b11480 has --moe-cache-mib (initial single-GPU implementation).
     if meta.get("moe_cache_mib"):
         args += ["--moe-cache-mib", str(meta["moe_cache_mib"])]
+    if meta.get("moe_cache_cpu_share") is not None:
+        args += ["--moe-cache-cpu-share", str(meta["moe_cache_cpu_share"])]
 
     # v0.7.0+ MoE offload: --cpu-moe (all experts on CPU) or --n-cpu-moe N (partial).
     # cpu_moe takes precedence; if absent, fall back to n_cpu_moe.
@@ -292,6 +337,8 @@ def build_llama_args(model_id: str, meta: Dict[str, Any], slot: Slot) -> List[st
     # --load-mode: v0.7.0+ replacement for --no-mmap.
     if meta.get("load_mode"):
         args += ["--load-mode", str(meta["load_mode"])]
+    if meta.get("lazy_mode"):
+        args += ["--lazy-mode", "on"]
 
     if meta.get("n_cpu_ffn") is not None:
         args += ["--n-cpu-ffn", str(meta["n_cpu_ffn"])]
@@ -313,6 +360,10 @@ def build_llama_args(model_id: str, meta: Dict[str, Any], slot: Slot) -> List[st
     override_tensors = meta.get("override_tensors")
     if override_tensors:
         args += ["--override-tensor", str(override_tensors)]
+
+    override_kv = meta.get("override_kv")
+    if override_kv:
+        args += ["--override-kv", str(override_kv)]
 
     # MTP speculative decoding for qwen35/qwen4exp.
     # Speculative decoding: MTP takes precedence, otherwise honor spec_type.
@@ -338,8 +389,11 @@ def build_llama_args(model_id: str, meta: Dict[str, Any], slot: Slot) -> List[st
     # Concurrent server slots for batched serving (e.g. a resident research
     # lane). llama-server default is -1 (auto); set a fixed count via the
     # registry "parallel" key so a single model serves N streams on one GPU.
+    # For single-slot models default to --parallel 1 to avoid wasted VRAM.
     if meta.get("parallel"):
         args += ["--parallel", str(meta["parallel"])]
+    elif not meta.get("wide_slot"):
+        args += ["--parallel", "1"]
 
     return args
 
@@ -363,8 +417,26 @@ def write_strata_profile(model_id: str, meta: Dict[str, Any], slot: Slot) -> Pat
 
 
 def build_strata_args(model_id: str, meta: Dict[str, Any], slot: Slot) -> List[str]:
+    if meta.get("strata_runtime"):
+        # GGUF-route models are launched via strata runtime start/stop using a
+        # per-slot launch preset saved under ~/.local/state/strata/launch/.
+        # The runtime CLI expects the preset name with its 'launch-' prefix.
+        # A registry model may set strata_preset to override the default base.
+        preset_base = meta.get("strata_preset", "launch-qwen4-35b-a3b-strata")
+        preset = f"{preset_base}-{slot.index}"
+        return [
+            str(STRATA_BIN),
+            "runtime",
+            "start",
+            "--profile",
+            preset,
+            "--wait",
+            "600",
+            "--output",
+            "json",
+        ]
     profile_path = write_strata_profile(model_id, meta, slot)
-    parallel = 2 if meta.get("wide_slot") else 1
+    parallel = meta.get("parallel", 2 if meta.get("wide_slot") else 1)  # read meta parallel (per-instance); default 2 if wide_slot else 1
     return [
         str(STRATA_BIN),
         "serve",
@@ -512,9 +584,25 @@ class Orchestrator:
 
     # --- llama-server process management ---
 
-    async def _kill_slot(self, slot: Slot) -> None:
-        """Kill the child process on this slot. Caller must hold slot.lock."""
-        if slot.process and slot.process.poll() is None:
+    async def _kill_slot(self, slot: Slot) -> bool:
+        """Kill the child process on this slot. Caller must hold slot.lock.
+
+        Returns True if a running process was actually terminated/killed.
+        """
+        killed = False
+        if slot.runtime_profile:
+            logger.info("Stopping strata runtime %s on slot %d", slot.runtime_profile, slot.index)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    str(STRATA_BIN), "runtime", "stop", "--profile", slot.runtime_profile,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+                logger.info("strata runtime stop output: %s", stdout.decode(errors="replace").strip())
+            except Exception:
+                logger.exception("Failed to stop strata runtime %s on slot %d", slot.runtime_profile, slot.index)
+            slot.runtime_profile = None
+            killed = True
+        elif slot.process and slot.process.poll() is None:
             logger.info("Terminating llama-server on slot %d (pid %s)", slot.index, slot.process.pid)
             try:
                 slot.process.terminate()
@@ -523,9 +611,11 @@ class Orchestrator:
                 logger.warning("Slot %d did not terminate in 10s; killing", slot.index)
                 slot.process.kill()
                 await asyncio.to_thread(slot.process.wait)
+            killed = True
         slot.process = None
         slot.state = "init"
         slot.loaded_model = None
+        return killed
 
     async def _start_model(
         self, slot: Slot, model_id: str, reset_flight_state: bool = True
@@ -562,27 +652,33 @@ class Orchestrator:
             slot.ready_event.set()
         return ok
 
-    async def _start_strata_locked(self, slot: Slot, model_id: str, meta: Dict[str, Any]) -> bool:
-        """Start Strata on a single GPU slot (or both GPUs for wide_slot)."""
-        if slot.state == "ready" and slot.loaded_model == model_id:
-            return True
-        await self._kill_slot(slot)
+    def _strata_log_has_fallback(self, log_path: Path, tail_bytes: int = 200_000) -> bool:
+        """Return True if the most recent Strata start in the log is a no-drafter fallback.
 
-        # Warm the page cache in parallel with VRAM drain so the model files
-        # are resident in RAM before Strata starts reading them.
-        warm_task: Optional[asyncio.Task] = asyncio.create_task(warm_strata_cache())
+        Strata silently downgrades to a tiny-cache, no-drafter mode when it cannot
+        allocate the full expert cache + drafter.  The engine log contains plain
+        markers for this fallback.  We look only at the tail to avoid stale markers
+        from earlier process lifetimes in the same log file.
+        """
+        if not log_path.exists():
+            return False
+        try:
+            size = log_path.stat().st_size
+            start = max(0, size - tail_bytes)
+            with log_path.open("rb") as f:
+                f.seek(start)
+                tail = f.read().decode(errors="replace")
+        except Exception:
+            return False
+        markers = (
+            "starting it again without a drafter",
+            "short of GPU memory",
+            "no VRAM is left for the expert cache",
+        )
+        return any(m in tail for m in markers)
 
-        if meta.get("wide_slot"):
-            sibling = self.slots[1 - slot.index]
-            await self._kill_slot(sibling)
-            await wait_for_all_vram_drain(SLOT_GPUS, timeout=VRAM_DRAIN_TIMEOUT)
-        else:
-            await wait_for_vram_drain(slot.gpu, timeout=VRAM_DRAIN_TIMEOUT)
-
-        # Ensure the warmer finishes before we start Strata; if it is slower
-        # than the drain we pay its remaining time here.
-        await warm_task
-
+    async def _do_strata_start(self, slot: Slot, model_id: str, meta: Dict[str, Any]) -> bool:
+        """One attempt to start Strata after the slot has been killed/drained."""
         args = build_strata_args(model_id, meta, slot)
         log_path = LOG_DIR / f"strata-slot{slot.index}-{model_id}.log"
         logger.info("Starting Strata on slot %d (GPU %d, port %d) for %s: %s",
@@ -593,6 +689,9 @@ class Orchestrator:
             env = os.environ.copy()
             env["STRATA_DATA_DIR"] = os.environ.get("STRATA_DATA_DIR", str(DATA_DIR / "strata"))
             env["CUDA_HOME"] = os.environ.get("CUDA_HOME", "/usr/local/cuda")
+            # Note: strata runtime mode resolves launch presets under the service
+            # user's ~/.local/state/strata/launch/, so the service must run with a
+            # HOME that contains them (see the Strata runtime note in README).
             # Strata expert-arena backing file (engine knob STRATA_ARENA_MMAP): the arena
             # becomes file-backed, "not locked, not pinned" — reclaimable under pressure,
             # which is what makes dual Strata possible on this host. First start writes
@@ -602,7 +701,7 @@ class Orchestrator:
             arena_base = env.get("STRATA_ARENA_MMAP_BASE")
             if arena_base:
                 env["STRATA_ARENA_MMAP"] = f"{arena_base}/slot{slot.index}.arena"
-            f = log_path.open("wb")
+            f = log_path.open("ab")
             slot.process = subprocess.Popen(
                 args,
                 stdout=f,
@@ -610,12 +709,19 @@ class Orchestrator:
                 env=env,
                 start_new_session=True,
             )
+            if meta.get("strata_runtime"):
+                preset_base = meta.get("strata_preset", "launch-qwen4-35b-a3b-strata")
+                slot.runtime_profile = f"{preset_base}-{slot.index}"
         except Exception:
             logger.exception("Failed to start Strata on slot %d", slot.index)
             slot.state = "error"
             return False
 
         if await wait_for_health(slot, timeout=HEALTH_START_TIMEOUT):
+            if self._strata_log_has_fallback(log_path):
+                logger.warning("Strata on slot %d started but fell back to a degraded (no-drafter) mode", slot.index)
+                await self._kill_slot(slot)
+                return False
             slot.loaded_model = model_id
             slot.state = "ready"
             logger.info("Strata ready on slot %d (GPU %d, port %d) for %s",
@@ -624,8 +730,71 @@ class Orchestrator:
         else:
             logger.error("Strata on slot %d failed to become healthy for %s", slot.index, model_id)
             await self._kill_slot(slot)
-            slot.state = "error"
             return False
+
+    async def _start_strata_locked(self, slot: Slot, model_id: str, meta: Dict[str, Any]) -> bool:
+        """Start Strata on a single GPU slot (or both GPUs for wide_slot)."""
+        if slot.state == "ready" and slot.loaded_model == model_id:
+            return True
+
+        log_path = LOG_DIR / f"strata-slot{slot.index}-{model_id}.log"
+
+        killed = await self._kill_slot(slot)
+
+        # Warm the page cache in parallel with VRAM drain so the model files
+        # are resident in RAM before Strata starts reading them.
+        warm_task: Optional[asyncio.Task] = asyncio.create_task(warm_strata_cache())
+
+        if meta.get("wide_slot"):
+            sibling = self.slots[1 - slot.index]
+            killed = killed or await self._kill_slot(sibling)
+            if killed:
+                for g in SLOT_GPUS:
+                    await defrag_gpu(g)
+            drained = await wait_for_all_vram_drain(SLOT_GPUS, timeout=VRAM_DRAIN_TIMEOUT)
+        else:
+            if killed:
+                await defrag_gpu(slot.gpu)
+            drained = await wait_for_vram_drain(slot.gpu, timeout=VRAM_DRAIN_TIMEOUT)
+
+        if not drained:
+            logger.warning("VRAM did not drain fully for slot %d before Strata start; trying defrag and waiting again", slot.index)
+            await defrag_gpu(slot.gpu)
+            if meta.get("wide_slot"):
+                for g in SLOT_GPUS:
+                    await defrag_gpu(g)
+                drained = await wait_for_all_vram_drain(SLOT_GPUS, timeout=VRAM_DRAIN_TIMEOUT // 2)
+            else:
+                drained = await wait_for_vram_drain(slot.gpu, timeout=VRAM_DRAIN_TIMEOUT // 2)
+            if not drained:
+                logger.error("VRAM still not drained for slot %d; aborting Strata start", slot.index)
+                await warm_task
+                slot.state = "error"
+                return False
+
+        # Ensure the warmer finishes before we start Strata; if it is slower
+        # than the drain we pay its remaining time here.
+        await warm_task
+
+        if await self._do_strata_start(slot, model_id, meta):
+            return True
+
+        # One retry after a degraded/failed start: kill, defrag, drain, restart.
+        logger.warning("Retrying Strata start on slot %d after degraded/failed attempt", slot.index)
+        await self._kill_slot(slot)
+        await defrag_gpu(slot.gpu)
+        if meta.get("wide_slot"):
+            sibling = self.slots[1 - slot.index]
+            await self._kill_slot(sibling)
+            for g in SLOT_GPUS:
+                await defrag_gpu(g)
+            await wait_for_all_vram_drain(SLOT_GPUS, timeout=VRAM_DRAIN_TIMEOUT)
+        else:
+            await wait_for_vram_drain(slot.gpu, timeout=VRAM_DRAIN_TIMEOUT)
+        ok = await self._do_strata_start(slot, model_id, meta)
+        if not ok:
+            slot.state = "error"
+        return ok
 
     async def _start_model_locked(self, slot: Slot, model_id: str, meta: Dict[str, Any]) -> bool:
         if slot.state == "ready" and slot.loaded_model == model_id:
@@ -1077,6 +1246,24 @@ class Orchestrator:
                     headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
                     logger.info("Strata thinking-budget ladder: model=%s effort=%s -> reasoning_budget_tokens=%d",
                                 slot.loaded_model, effort, ladder[effort])
+            elif meta.get("reasoning") and "reasoning_effort" in (meta.get("chat_template_kwargs") or {}):
+                # Non-Strata reasoning model whose chat template understands
+                # reasoning_effort (e.g. Qwen4). OpenCode variants send the effort
+                # top-level; merge it into chat_template_kwargs so the template sees it.
+                # Qwen4's template rejects reasoning_effort="off" unless enable_thinking
+                # is also false, so handle that combination explicitly.
+                ctk = data.get("chat_template_kwargs")
+                ctk = ctk if isinstance(ctk, dict) else {}
+                effort = data.get("reasoning_effort") or ctk.get("reasoning_effort")
+                if isinstance(effort, str):
+                    ctk = {**ctk, "reasoning_effort": effort}
+                    if effort == "off":
+                        ctk["enable_thinking"] = False
+                    data["chat_template_kwargs"] = ctk
+                    body = json.dumps(data).encode("utf-8")
+                    headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
+                    logger.info("Reasoning effort mapped to chat_template_kwargs: model=%s effort=%s",
+                                slot.loaded_model, effort)
 
         start = time.time()
         try:
